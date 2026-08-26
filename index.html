@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#0f1720">
+<title>WAV 파형 자르기</title>
+<style>
+  :root{ --bg:#0f1720; --panel:#182432; --line:#26374a; --accent:#2bd67b;
+         --sel:rgba(255,196,0,.30); --sel-line:#ffc400; --text:#e7eef5; --muted:#8aa0b4; }
+  *{box-sizing:border-box; -webkit-tap-highlight-color:transparent;}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--text);
+       font-family:-apple-system,"Noto Sans KR",system-ui,sans-serif;}
+  header{padding:10px 12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+       background:var(--panel);border-bottom:1px solid var(--line);}
+  h1{font-size:16px;margin:0;font-weight:700;}
+  .grow{flex:1}
+  label.file{background:var(--accent);color:#04210f;font-weight:700;padding:9px 14px;
+       border-radius:10px;font-size:14px;}
+  label.file input{display:none}
+  #info{font-size:12px;color:var(--muted);padding:6px 12px;line-height:1.5;}
+  #view{position:relative;width:100%;touch-action:none;background:#0b131b;}
+  canvas{display:block;width:100%;}
+  #wave{height:220px}
+  #spec{height:150px;display:none}
+  .bar{display:flex;gap:8px;flex-wrap:wrap;padding:10px 12px;background:var(--panel);
+       border-top:1px solid var(--line);position:sticky;bottom:0;}
+  button{flex:1;min-width:96px;padding:13px 8px;border:none;border-radius:12px;
+       font-size:15px;font-weight:700;color:var(--text);background:var(--line);}
+  button:active{filter:brightness(1.3)}
+  button.save{background:var(--accent);color:#04210f}
+  button.del{background:#e0533d;color:#fff}
+  button:disabled{opacity:.4}
+  .toggles{display:flex;gap:8px;padding:0 12px 8px;flex-wrap:wrap}
+  .toggles button{flex:0 1 auto;min-width:0;padding:8px 12px;font-size:13px;font-weight:600;background:#22333f}
+  .hint{font-size:12px;color:var(--muted);padding:2px 12px 10px;line-height:1.5}
+  .legend{display:flex;gap:12px;font-size:11px;color:var(--muted);padding:0 12px 6px;flex-wrap:wrap}
+</style>
+</head>
+<body>
+<header>
+  <h1>🎵 WAV 파형 자르기</h1>
+  <div class="grow"></div>
+  <label class="file">파일 열기<input id="fileInput" type="file" accept=".wav,audio/*"></label>
+</header>
+
+<div id="info">WAV 파일을 열어 주세요. 파형에서 손가락으로 <b>드래그</b>하면 구간이 선택됩니다.</div>
+<div class="legend">
+  <span>▸ 진폭이 큰 곳 = 소리(음악/음성)</span>
+  <span>▸ 평평한 곳 = 무음</span>
+  <span>▸ 스펙트로그램 = 음악·음성·잡음 구분에 도움</span>
+</div>
+
+<div id="view">
+  <canvas id="wave"></canvas>
+  <canvas id="spec"></canvas>
+</div>
+
+<div class="toggles">
+  <button id="btnSpec">스펙트로그램 켜기</button>
+  <button id="btnZoomSel">선택구간 확대</button>
+  <button id="btnZoomAll">전체 보기</button>
+  <button id="btnClear">선택 해제</button>
+</div>
+<div class="hint" id="selInfo">선택된 구간이 없습니다.</div>
+
+<div class="bar">
+  <button id="btnPlay">▶ 재생</button>
+  <button id="btnSave" class="save" disabled>💾 구간 저장</button>
+  <button id="btnDel" class="del" disabled>✂ 구간 삭제</button>
+</div>
+<div class="bar" style="border-top:none;padding-top:0">
+  <button id="btnUndo" disabled>↶ 되돌리기</button>
+  <button id="btnSaveAll">📁 전체 저장</button>
+</div>
+<div class="hint">키보드가 있으면 <b>Enter</b>=구간 저장, <b>Delete</b>=구간 삭제, <b>Space</b>=재생/정지</div>
+
+<script>
+"use strict";
+(function(){
+  // ---------- 상태 ----------
+  var AC = null;                // AudioContext
+  var sampleRate = 44100;
+  var channels = [];            // Float32Array[] (편집 대상, 전 채널)
+  var monoView = null;          // 화면용 모노 믹스
+  var fileName = "audio";
+  var viewStart = 0, viewEnd = 0;   // 화면에 보이는 시간 범위(초)
+  var selA = null, selB = null;      // 선택 구간(초)
+  var undoStack = [];
+  var playing = false, playSrc = null, playTimer = null, playStartT = 0, playFrom = 0;
+  var specOn = false;
+
+  var wave = document.getElementById("wave");
+  var spec = document.getElementById("spec");
+  var wctx = wave.getContext("2d");
+  var sctx = spec.getContext("2d");
+
+  function totalDur(){ return channels.length ? channels[0].length / sampleRate : 0; }
+
+  // ---------- 파일 열기 ----------
+  document.getElementById("fileInput").addEventListener("change", function(e){
+    var f = e.target.files[0]; if(!f) return;
+    fileName = f.name.replace(/\.[^.]+$/,"") || "audio";
+    var reader = new FileReader();
+    reader.onload = function(){
+      if(!AC) AC = new (window.AudioContext||window.webkitAudioContext)();
+      AC.decodeAudioData(reader.result.slice(0), function(buf){
+        sampleRate = buf.sampleRate;
+        channels = [];
+        for(var c=0;c<buf.numberOfChannels;c++) channels.push(Float32Array.from(buf.getChannelData(c)));
+        buildMono();
+        viewStart = 0; viewEnd = totalDur();
+        selA = selB = null; undoStack = [];
+        updateButtons();
+        setInfo(f.name, buf.numberOfChannels);
+        drawAll();
+      }, function(err){ alert("이 파일을 디코딩할 수 없습니다.\n표준 WAV(PCM) 파일인지 확인해 주세요."); });
+    };
+    reader.readAsArrayBuffer(f);
+  });
+
+  function buildMono(){
+    var n = channels[0].length, m = new Float32Array(n), nc = channels.length;
+    for(var i=0;i<n;i++){ var s=0; for(var c=0;c<nc;c++) s+=channels[c][i]; m[i]=s/nc; }
+    monoView = m;
+  }
+
+  function setInfo(name, nc){
+    document.getElementById("info").innerHTML =
+      "<b>"+name+"</b> · "+nc+"채널 · "+sampleRate+" Hz · 길이 "+totalDur().toFixed(2)+"초";
+  }
+
+  // ---------- 캔버스 크기 ----------
+  function fitCanvas(cv){
+    var dpr = window.devicePixelRatio||1;
+    var w = cv.clientWidth, h = cv.clientHeight;
+    cv.width = Math.max(1, Math.round(w*dpr));
+    cv.height = Math.max(1, Math.round(h*dpr));
+    return dpr;
+  }
+
+  // ---------- 그리기 ----------
+  function drawAll(){ drawWave(); if(specOn) drawSpec(); }
+
+  function timeToX(t, w){ return (t-viewStart)/(viewEnd-viewStart)*w; }
+  function xToTime(x, w){ return viewStart + x/w*(viewEnd-viewStart); }
+
+  function drawWave(){
+    if(!monoView){ return; }
+    var dpr = fitCanvas(wave);
+    var W = wave.width, H = wave.height, mid = H/2;
+    wctx.clearRect(0,0,W,H);
+    // 배경 그리드
+    wctx.strokeStyle = "#17222e"; wctx.lineWidth = 1;
+    wctx.beginPath(); wctx.moveTo(0,mid); wctx.lineTo(W,mid); wctx.stroke();
+
+    var i0 = Math.max(0, Math.floor(viewStart*sampleRate));
+    var i1 = Math.min(monoView.length, Math.ceil(viewEnd*sampleRate));
+    var span = i1-i0; if(span<=0){return;}
+    var cols = W;
+    var step = span/cols;
+
+    // 선택 구간 음영
+    if(selA!==null && selB!==null){
+      var xa = timeToX(Math.min(selA,selB), W), xb = timeToX(Math.max(selA,selB), W);
+      wctx.fillStyle = getCss('--sel');
+      wctx.fillRect(xa,0,xb-xa,H);
+      wctx.strokeStyle = getCss('--sel-line'); wctx.lineWidth = 2;
+      wctx.beginPath(); wctx.moveTo(xa,0);wctx.lineTo(xa,H); wctx.moveTo(xb,0);wctx.lineTo(xb,H); wctx.stroke();
+    }
+
+    // min/max 포락선
+    wctx.strokeStyle = getCss('--accent'); wctx.lineWidth = 1;
+    wctx.beginPath();
+    for(var x=0;x<cols;x++){
+      var a = i0 + Math.floor(x*step), b = i0 + Math.floor((x+1)*step);
+      if(b<=a) b=a+1; if(b>i1) b=i1;
+      var mn=1e9, mx=-1e9;
+      for(var k=a;k<b;k++){ var v=monoView[k]; if(v<mn)mn=v; if(v>mx)mx=v; }
+      if(mn>mx){mn=0;mx=0;}
+      var y1 = mid - mx*mid*0.95, y2 = mid - mn*mid*0.95;
+      wctx.moveTo(x, y1); wctx.lineTo(x, y2);
+    }
+    wctx.stroke();
+
+    // 재생 위치선
+    if(playing){
+      var pt = playFrom + (AC.currentTime - playStartT);
+      var px = timeToX(pt, W);
+      if(px>=0 && px<=W){ wctx.strokeStyle="#ff4d4d";wctx.lineWidth=2;
+        wctx.beginPath();wctx.moveTo(px,0);wctx.lineTo(px,H);wctx.stroke(); }
+    }
+  }
+
+  function getCss(name){ return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+  // ---------- 스펙트로그램(간이 FFT, 요청 시에만) ----------
+  function drawSpec(){
+    if(!monoView) return;
+    fitCanvas(spec);
+    var W = spec.width, H = spec.height;
+    sctx.clearRect(0,0,W,H);
+    var i0 = Math.max(0, Math.floor(viewStart*sampleRate));
+    var i1 = Math.min(monoView.length, Math.ceil(viewEnd*sampleRate));
+    var span = i1-i0; if(span < 256){ return; }
+    var N = 512;                       // FFT 크기
+    var cols = Math.min(W, 400);       // 속도 위해 열 수 제한
+    var hop = Math.max(1, Math.floor((span - N)/cols));
+    var re = new Float32Array(N), im = new Float32Array(N);
+    var win = new Float32Array(N);
+    for(var w2=0;w2<N;w2++) win[w2] = 0.5-0.5*Math.cos(2*Math.PI*w2/(N-1)); // Hann
+    var img = sctx.createImageData(cols, N/2);
+    for(var col=0; col<cols; col++){
+      var base = i0 + col*hop;
+      for(var n=0;n<N;n++){ var s = base+n<i1? monoView[base+n]:0; re[n]=s*win[n]; im[n]=0; }
+      fft(re, im);
+      for(var f=0; f<N/2; f++){
+        var mag = Math.sqrt(re[f]*re[f]+im[f]*im[f]);
+        var db = 20*Math.log10(mag+1e-9);
+        var v = (db+80)/80; if(v<0)v=0; if(v>1)v=1;      // -80dB~0dB → 0~1
+        var col3 = magma(v);
+        var yy = (N/2-1-f);                               // 저주파가 아래
+        var idx = (yy*cols+col)*4;
+        img.data[idx]=col3[0]; img.data[idx+1]=col3[1]; img.data[idx+2]=col3[2]; img.data[idx+3]=255;
+      }
+    }
+    // 임시 캔버스에 그린 뒤 스케일
+    var tmp = document.createElement("canvas"); tmp.width=cols; tmp.height=N/2;
+    tmp.getContext("2d").putImageData(img,0,0);
+    sctx.imageSmoothingEnabled=true;
+    sctx.drawImage(tmp,0,0,cols,N/2,0,0,W,H);
+  }
+
+  // 반복형 radix-2 FFT (N은 2의 거듭제곱)
+  function fft(re, im){
+    var n = re.length, j = 0;
+    for(var i=1;i<n;i++){
+      var bit = n>>1;
+      for(; j & bit; bit>>=1) j^=bit;
+      j^=bit;
+      if(i<j){ var tr=re[i];re[i]=re[j];re[j]=tr; var ti=im[i];im[i]=im[j];im[j]=ti; }
+    }
+    for(var len=2; len<=n; len<<=1){
+      var ang = -2*Math.PI/len;
+      var wr = Math.cos(ang), wi = Math.sin(ang);
+      for(var s=0;s<n;s+=len){
+        var cr=1, ci=0;
+        for(var k=0;k<len/2;k++){
+          var ur=re[s+k], ui=im[s+k];
+          var vr=re[s+k+len/2]*cr - im[s+k+len/2]*ci;
+          var vi=re[s+k+len/2]*ci + im[s+k+len/2]*cr;
+          re[s+k]=ur+vr; im[s+k]=ui+vi;
+          re[s+k+len/2]=ur-vr; im[s+k+len/2]=ui-vi;
+          var ncr = cr*wr - ci*wi; ci = cr*wi + ci*wr; cr = ncr;
+        }
+      }
+    }
+  }
+  function magma(v){ // 0~1 → 근사 magma 컬러맵
+    var r = Math.min(255, Math.max(0, 255*Math.pow(v,0.6)));
+    var g = Math.min(255, Math.max(0, 255*Math.pow(v,1.8)-30));
+    var b = Math.min(255, Math.max(0, 255*(0.4*v + 0.5*Math.pow(v,3)) + 40*Math.sin(v*3.14)));
+    return [r,g,b];
+  }
+
+  // ---------- 선택(터치/마우스) ----------
+  var dragging=false, dragStartT=0;
+  function evtTime(e){
+    var rect = wave.getBoundingClientRect();
+    var cx = (e.touches? e.touches[0].clientX : e.clientX) - rect.left;
+    var t = xToTime(cx, wave.clientWidth);
+    return Math.max(viewStart, Math.min(viewEnd, t));
+  }
+  function startDrag(e){ if(!monoView)return; e.preventDefault(); dragging=true;
+    dragStartT = evtTime(e); selA = dragStartT; selB = dragStartT; drawWave(); }
+  function moveDrag(e){ if(!dragging)return; e.preventDefault();
+    var t = evtTime(e); selA = Math.min(dragStartT,t); selB = Math.max(dragStartT,t);
+    drawWave(); updateSelInfo(); }
+  function endDrag(e){ if(!dragging)return; dragging=false;
+    if(selA!==null && Math.abs(selB-selA) < 0.002){ selA=selB=null; }
+    updateButtons(); updateSelInfo(); drawWave(); }
+
+  wave.addEventListener("mousedown", startDrag);
+  window.addEventListener("mousemove", moveDrag);
+  window.addEventListener("mouseup", endDrag);
+  wave.addEventListener("touchstart", startDrag, {passive:false});
+  wave.addEventListener("touchmove", moveDrag, {passive:false});
+  wave.addEventListener("touchend", endDrag);
+
+  function updateSelInfo(){
+    var el = document.getElementById("selInfo");
+    if(selA===null||selB===null){ el.textContent="선택된 구간이 없습니다."; return; }
+    var a=Math.min(selA,selB), b=Math.max(selA,selB);
+    el.innerHTML = "선택: <b>"+fmt(a)+"</b> ~ <b>"+fmt(b)+"</b>  (길이 "+(b-a).toFixed(3)+"초)";
+  }
+  function fmt(t){ var m=Math.floor(t/60), s=t-m*60; return m+":"+s.toFixed(3).padStart(6,"0"); }
+
+  function updateButtons(){
+    var has = (selA!==null && selB!==null && Math.abs(selB-selA)>0.002);
+    document.getElementById("btnSave").disabled = !has;
+    document.getElementById("btnDel").disabled = !has;
+    document.getElementById("btnUndo").disabled = undoStack.length===0;
+  }
+
+  // ---------- 선택 구간 → 샘플 인덱스 ----------
+  function selSamples(){
+    if(selA===null||selB===null) return null;
+    var a=Math.min(selA,selB), b=Math.max(selA,selB);
+    var i0=Math.max(0,Math.round(a*sampleRate)), i1=Math.min(channels[0].length,Math.round(b*sampleRate));
+    if(i1<=i0) return null; return [i0,i1];
+  }
+
+  // ---------- 구간 저장 ----------
+  document.getElementById("btnSave").addEventListener("click", saveSelection);
+  function saveSelection(){
+    var idx = selSamples(); if(!idx){ return; }
+    var seg = channels.map(function(ch){ return ch.subarray(idx[0], idx[1]); });
+    var blob = encodeWAV(seg, sampleRate);
+    downloadBlob(blob, fileName+"_cut.wav");
+  }
+
+  // ---------- 구간 삭제 ----------
+  document.getElementById("btnDel").addEventListener("click", deleteSelection);
+  function deleteSelection(){
+    var idx = selSamples(); if(!idx){ return; }
+    undoStack.push(channels.map(function(ch){ return Float32Array.from(ch); }));
+    if(undoStack.length>20) undoStack.shift();
+    channels = channels.map(function(ch){
+      var out = new Float32Array(ch.length-(idx[1]-idx[0]));
+      out.set(ch.subarray(0,idx[0]),0);
+      out.set(ch.subarray(idx[1]),idx[0]);
+      return out;
+    });
+    buildMono();
+    if(viewEnd>totalDur()) viewEnd = totalDur();
+    if(viewStart>=viewEnd) viewStart=0;
+    selA=selB=null; updateButtons(); updateSelInfo(); setInfo(fileName, channels.length); drawAll();
+  }
+
+  document.getElementById("btnUndo").addEventListener("click", function(){
+    if(!undoStack.length) return;
+    channels = undoStack.pop(); buildMono();
+    viewEnd = totalDur(); if(viewStart>=viewEnd) viewStart=0;
+    selA=selB=null; updateButtons(); updateSelInfo(); setInfo(fileName, channels.length); drawAll();
+  });
+
+  document.getElementById("btnSaveAll").addEventListener("click", function(){
+    if(!channels.length) return;
+    var blob = encodeWAV(channels, sampleRate);
+    downloadBlob(blob, fileName+"_edited.wav");
+  });
+
+  // ---------- 확대/해제 ----------
+  document.getElementById("btnZoomSel").addEventListener("click", function(){
+    if(selA===null||selB===null) return;
+    viewStart=Math.min(selA,selB); viewEnd=Math.max(selA,selB); drawAll();
+  });
+  document.getElementById("btnZoomAll").addEventListener("click", function(){
+    viewStart=0; viewEnd=totalDur(); drawAll();
+  });
+  document.getElementById("btnClear").addEventListener("click", function(){
+    selA=selB=null; updateButtons(); updateSelInfo(); drawWave();
+  });
+  document.getElementById("btnSpec").addEventListener("click", function(){
+    specOn=!specOn; spec.style.display = specOn?"block":"none";
+    this.textContent = specOn?"스펙트로그램 끄기":"스펙트로그램 켜기";
+    if(specOn) drawSpec();
+  });
+
+  // ---------- 재생 ----------
+  document.getElementById("btnPlay").addEventListener("click", togglePlay);
+  function togglePlay(){
+    if(!channels.length) return;
+    if(playing){ stopPlay(); return; }
+    if(AC.state==="suspended") AC.resume();
+    var idx = selSamples();
+    var s = idx? idx[0]:Math.floor(viewStart*sampleRate);
+    var e = idx? idx[1]:Math.floor(viewEnd*sampleRate);
+    var len = e-s; if(len<=0) return;
+    var buf = AC.createBuffer(channels.length, len, sampleRate);
+    for(var c=0;c<channels.length;c++) buf.getChannelData(c).set(channels[c].subarray(s,e));
+    playSrc = AC.createBufferSource(); playSrc.buffer=buf; playSrc.connect(AC.destination);
+    playSrc.onended = stopPlay;
+    playFrom = s/sampleRate; playStartT = AC.currentTime;
+    playSrc.start(); playing=true;
+    document.getElementById("btnPlay").textContent="⏹ 정지";
+    playTimer = setInterval(drawWave, 40);
+  }
+  function stopPlay(){
+    playing=false; if(playSrc){ try{playSrc.stop();}catch(e){} playSrc=null; }
+    if(playTimer){ clearInterval(playTimer); playTimer=null; }
+    document.getElementById("btnPlay").textContent="▶ 재생"; drawWave();
+  }
+
+  // ---------- WAV 인코딩 (16-bit PCM, N채널) ----------
+  function encodeWAV(chs, sr){
+    var nc = chs.length, n = chs[0].length;
+    var bytesPerSample = 2;
+    var blockAlign = nc*bytesPerSample;
+    var dataLen = n*blockAlign;
+    var buffer = new ArrayBuffer(44+dataLen);
+    var view = new DataView(buffer);
+    function wstr(off,s){ for(var i=0;i<s.length;i++) view.setUint8(off+i,s.charCodeAt(i)); }
+    wstr(0,"RIFF"); view.setUint32(4,36+dataLen,true); wstr(8,"WAVE");
+    wstr(12,"fmt "); view.setUint32(16,16,true); view.setUint16(20,1,true);
+    view.setUint16(22,nc,true); view.setUint32(24,sr,true);
+    view.setUint32(28,sr*blockAlign,true); view.setUint16(32,blockAlign,true);
+    view.setUint16(34,16,true); wstr(36,"data"); view.setUint32(40,dataLen,true);
+    var off=44;
+    for(var i=0;i<n;i++){
+      for(var c=0;c<nc;c++){
+        var v=Math.max(-1,Math.min(1,chs[c][i]));
+        view.setInt16(off, v<0? v*0x8000 : v*0x7FFF, true); off+=2;
+      }
+    }
+    return new Blob([view], {type:"audio/wav"});
+  }
+  function downloadBlob(blob, name){
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a"); a.href=url; a.download=name;
+    document.body.appendChild(a); a.click();
+    setTimeout(function(){ URL.revokeObjectURL(url); a.remove(); }, 1000);
+  }
+
+  // ---------- 키보드 ----------
+  window.addEventListener("keydown", function(e){
+    if(e.key==="Enter"){ if(!document.getElementById("btnSave").disabled) saveSelection(); }
+    else if(e.key==="Delete"||e.key==="Backspace"){ if(!document.getElementById("btnDel").disabled) deleteSelection(); }
+    else if(e.key===" "){ e.preventDefault(); togglePlay(); }
+  });
+
+  window.addEventListener("resize", function(){ if(monoView) drawAll(); });
+})();
+</script>
+</body>
+</html>
